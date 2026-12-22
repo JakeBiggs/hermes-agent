@@ -16,7 +16,10 @@ LOCAL_MODE_MODEL = "qwen4-35b-a3b-custom-qwen4-iq3xxs"
 LOCAL_MODE_PROVIDER = "custom:LLAMACPP STRATA"
 LOCAL_MODE_BASE_URL = "http://127.0.0.1:8082/v1"
 LOCAL_MODE_REASONING_EFFORT = "high"
-LOCAL_MODE_PROFILES = frozenset({"web-dev", "coder", "game-dev"})
+# reviewer added 22 Dec 2026: the reviewer profile runs on the local lane too when local mode is on
+# (the reviewer grid matched the paid reviewer on every mutant at $0); review dispatch is stamped
+# like any local worker and counts against the single-local-worker cap below.
+LOCAL_MODE_PROFILES = frozenset({"web-dev", "coder", "game-dev", "reviewer"})
 LOCAL_MODE_EVENT = "local_mode_route"
 
 
