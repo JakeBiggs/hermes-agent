@@ -3528,6 +3528,16 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
                 f"Context compression summary was truncated ({_TRUNCATED_SUMMARY_MARKER}): generation hit the output "
                 f"token cap and the summary is incomplete {where}"
             )
+        # A local summarizer with thinking disabled can answer the structured-summary prompt with
+        # a stray tool-call fragment or a bare heading instead of the requested sections. The body
+        # is non-empty and finish_reason is "stop", so the guards above let it through and it
+        # would become the checkpoint, silently wiping the compacted turns. The prompt always asks
+        # for "## " sections; reject a body with none (or implausibly short) like an empty body so
+        # it goes through the main-model retry instead of being committed.
+        if len(content.strip()) < 200 or "## " not in content:
+            raise RuntimeError(
+                f"Context compression summary unusable (no sections / too short, {len(content.strip())} chars) {where}"
+            )
         return content
 
     def _generate_summary(
