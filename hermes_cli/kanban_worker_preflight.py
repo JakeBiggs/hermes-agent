@@ -4,6 +4,92 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# --- kanban.local_mode (local patch, 21 Dec 2026) ---------------------------
+# While ``kanban.local_mode`` (DEFAULT profile config only; never a profile's own config.yaml) is
+# true, cards assigned to the worker profiles below run on the local llama-server behind the CT 102
+# ssh tunnel instead of the profile's DeepSeek route. The flag is read by fresh processes: the
+# per-spawn worker client (which stamps the card's route on the task row, the live channel the
+# running owner re-reads at admission), the dispatcher's cap resolver and the compression pin
+# (both in code the long-lived gateway process picks up on its next restart). The dashboard plugin
+# keeps the same model/base_url strings for its GET/PATCH /config route.
+LOCAL_MODE_MODEL = "qwen4-35b-a3b-custom-qwen4-iq3xxs"
+LOCAL_MODE_PROVIDER = "custom:LLAMACPP STRATA"
+LOCAL_MODE_BASE_URL = "http://127.0.0.1:8082/v1"
+LOCAL_MODE_REASONING_EFFORT = "high"
+LOCAL_MODE_PROFILES = frozenset({"web-dev", "coder", "game-dev"})
+LOCAL_MODE_EVENT = "local_mode_route"
+
+
+def local_mode_config_path():
+    """The DEFAULT profile's config.yaml; local mode is deliberately not a per-profile setting."""
+    from hermes_constants import get_default_hermes_root
+    return get_default_hermes_root() / "config.yaml"
+
+
+def _local_mode_kanban_cfg() -> dict:
+    """The default profile's ``kanban`` section, or {} when it cannot be read."""
+    try:
+        from hermes_cli.config_backend import ConfigBackendUnavailable
+        try:
+            from hermes_cli.config_effective import load_user_config_effective
+            cfg = load_user_config_effective(local_mode_config_path())
+        except ConfigBackendUnavailable:
+            return {}
+    except Exception:
+        return {}
+    kanban = cfg.get("kanban") if isinstance(cfg, dict) else None
+    return kanban if isinstance(kanban, dict) else {}
+
+
+def local_mode_enabled() -> bool:
+    """True only when the default profile's ``kanban.local_mode`` is the boolean True; any read
+    failure (including an unavailable config backend) answers False so dispatch keeps its old caps."""
+    try:
+        return _local_mode_kanban_cfg().get("local_mode") is True
+    except Exception:
+        return False
+
+
+def local_mode_target() -> dict:
+    """The route cards are stamped with: ``kanban.local_mode_model`` / ``_provider`` / ``_base_url``
+    in the DEFAULT profile's config.yaml when set, else the LOCAL_MODE_* constants (Strata's Qwen4
+    IQ3_XXS build on the 8082 tunnel). Switching lanes is a config edit, no code change."""
+    kanban = _local_mode_kanban_cfg()
+
+    def pick(key, default):
+        value = kanban.get(key)
+        return value.strip() if isinstance(value, str) and value.strip() else default
+
+    return {"model": pick("local_mode_model", LOCAL_MODE_MODEL),
+            "provider": pick("local_mode_provider", LOCAL_MODE_PROVIDER),
+            "base_url": pick("local_mode_base_url", LOCAL_MODE_BASE_URL)}
+
+
+def is_local_mode_route(model, base_url) -> bool:
+    """Whether a turn's main runtime is the local-mode endpoint (the compression pin keys on it)."""
+    target = local_mode_target()
+    base = str(base_url or "").strip().rstrip("/")
+    return (str(model or "").strip() == target["model"]
+            or base == target["base_url"].rstrip("/"))
+
+
+def local_mode_overrides(assignee, model_override, reasoning_effort) -> dict | None:
+    """The override bundle local mode pins on a card, or None when it does not apply.
+
+    A card carrying its own model override keeps it. Only the worker profiles qualify. The local
+    chat template rejects reasoning effort ``medium``, so the effort is ``high`` unless the card
+    already pins another explicit level.
+    """
+    if (model_override or "").strip():
+        return None
+    if str(assignee or "").strip().lower() not in LOCAL_MODE_PROFILES:
+        return None
+    effort = str(reasoning_effort or "").strip().lower()
+    if not effort or effort == "medium":
+        effort = LOCAL_MODE_REASONING_EFFORT
+    target = local_mode_target()
+    return {"model": target["model"], "provider": target["provider"], "reasoning_effort": effort}
+
 
 def task_model(task, config) -> tuple[str, bool]:
     """``(model, unresolved)`` the card runs: its ``--model`` (a card's ``--provider`` never comes

@@ -1709,7 +1709,21 @@ def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
     """Effective global concurrency cap: explicit config wins, else the
     memory-derived default. All config-parsing callers route through this so
     both paths agree.
+
+    kanban.local_mode (local patch, 21 Dec 2026): while the default profile's
+    flag is true the host runs ONE worker at a time, so the local llama-server
+    is never asked to serve two turns at once. The overlay is computed here and
+    kanban.max_in_progress stays untouched, applying again unchanged when local
+    mode is off. The gateway reads this on its next restart (its dispatcher
+    module is already imported); the CLI dispatch command and the worker client
+    read it fresh.
     """
+    try:
+        from hermes_cli.kanban_worker_preflight import local_mode_enabled
+        if local_mode_enabled():
+            return 1
+    except Exception:  # health: allow BLE001 -- a broken local-mode read must never disturb the old cap
+        pass
     if configured is not None:
         return configured
     return derive_default_max_in_progress()

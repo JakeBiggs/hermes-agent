@@ -9,6 +9,7 @@ except ModuleNotFoundError as exc:
 
 import asyncio
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import sys
@@ -46,7 +47,98 @@ class _Claim:
         return time.monotonic() - self.answered
 
 
+# --- kanban.local_mode (local patch, 21 Dec 2026) ---------------------------
+# The running gateway owner re-reads the task row when it admits a claim (build_kanban_policy),
+# so the card's own model/provider/reasoning override columns are the one route channel live
+# without restarting hermes-gateway. This process is fresh per spawn: when the DEFAULT profile's
+# kanban.local_mode is on and the card carries no model override of its own, stamp the local Qwen
+# route on the row for the run's duration, record a ``local_mode_route`` event carrying the run
+# id (which model actually ran, queryable from the task's events), and put the row's own values
+# back when the run ends. A worker killed before restoring leaves the stamp behind; the next
+# spawn reconciles it from that event before deciding.
+
+_LOCAL_ROUTE_COLUMNS = "assignee, model_override, provider_override, reasoning_effort"
+
+
+def _row_matches_route(row, route) -> bool:
+    return (row["model_override"] == route.get("model")
+            and row["provider_override"] == route.get("provider")
+            and row["reasoning_effort"] == route.get("reasoning_effort"))
+
+
+def _apply_local_mode_route(params, board_db):
+    """Stamp the local route for this attempt; return the restore token, or None when off/N-A."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_worker_preflight as pf
+    from hermes_cli.kanban_db_connect import connect_closing
+    task_id, run_id = params["task_id"], params["run_id"]
+    with connect_closing(Path(board_db)) as conn, kb.write_txn(conn):
+        row = conn.execute(f"SELECT {_LOCAL_ROUTE_COLUMNS} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        previous = {"model_override": row["model_override"], "provider_override": row["provider_override"],
+                    "reasoning_effort": row["reasoning_effort"]}
+        last = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+            (task_id, pf.LOCAL_MODE_EVENT)).fetchone()
+        if last is not None:
+            try:
+                stale = json.loads(last["payload"] or "null")
+            except (TypeError, ValueError):
+                stale = None
+            # A previous attempt that died before restoring: undo its stamp only while the row still
+            # carries exactly what it stamped (a later user edit wins).
+            if isinstance(stale, dict) and _row_matches_route(row, stale):
+                previous = dict(stale.get("previous") or {})
+                conn.execute(
+                    "UPDATE tasks SET model_override = ?, provider_override = ?, reasoning_effort = ? WHERE id = ?",
+                    (previous.get("model_override"), previous.get("provider_override"),
+                     previous.get("reasoning_effort"), task_id))
+                row = conn.execute(f"SELECT {_LOCAL_ROUTE_COLUMNS} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not pf.local_mode_enabled():
+            return None
+        route = pf.local_mode_overrides(row["assignee"], row["model_override"], row["reasoning_effort"])
+        if route is None:
+            return None
+        conn.execute(
+            "UPDATE tasks SET model_override = ?, provider_override = ?, reasoning_effort = ? WHERE id = ?",
+            (route["model"], route["provider"], route["reasoning_effort"], task_id))
+        kb._append_event(conn, task_id, pf.LOCAL_MODE_EVENT,
+                         {**route, "local_mode": True, "previous": previous}, run_id=run_id)
+    return {"task_id": task_id, "run_id": run_id, "route": route, "previous": previous}
+
+
+def _restore_local_mode_route(token, board_db):
+    """Put the card's own override values back, unless something edited them mid-run."""
+    if not token:
+        return
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(Path(board_db)) as conn, kb.write_txn(conn):
+        row = conn.execute(
+            "SELECT model_override, provider_override, reasoning_effort FROM tasks WHERE id = ?",
+            (token["task_id"],)).fetchone()
+        if row is None or not _row_matches_route(row, token["route"]):
+            return
+        previous = token["previous"]
+        conn.execute(
+            "UPDATE tasks SET model_override = ?, provider_override = ?, reasoning_effort = ? WHERE id = ?",
+            (previous.get("model_override"), previous.get("provider_override"),
+             previous.get("reasoning_effort"), token["task_id"]))
+
+
 async def run(params, board_db):
+    token = await asyncio.to_thread(_apply_local_mode_route, params, board_db)
+    try:
+        return await _run_claim(params, board_db)
+    finally:
+        try:
+            await asyncio.to_thread(_restore_local_mode_route, token, board_db)
+        except Exception as exc:  # keep the worker's verdict; the next spawn reconciles the stamp
+            print(f'kanban local mode: restore deferred: {exc}', file=sys.stderr)
+
+
+async def _run_claim(params, board_db):
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
     from hermes_cli.gateway_owner_restart import restartable

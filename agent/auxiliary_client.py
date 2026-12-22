@@ -4417,6 +4417,37 @@ def _try_discovery_chain() -> tuple[Optional[OpenAI], Optional[str], str]:
     return None, None, ""
 
 
+def _kanban_local_mode_compression_pin(
+    main_provider: str, main_model: str, runtime_base_url: str
+) -> Optional[tuple[OpenAI, str, str]]:
+    """Local patch (21 Dec 2026): while ``kanban.local_mode`` runs a Kanban worker on the local
+    llama-server, the worker's compression (``provider: auto``) would inherit that Qwen runtime.
+    Compaction must stay on the profile's own main provider instead; pin it explicitly here from the
+    profile's config (never by editing a profile file). Only ``task == "compression"`` calls this."""
+    try:
+        from hermes_cli.kanban_worker_preflight import is_local_mode_route, local_mode_enabled
+        if not (main_provider and main_model):
+            return None
+        if not is_local_mode_route(main_model, runtime_base_url) or not local_mode_enabled():
+            return None
+        from hermes_cli.config import load_config_readonly
+        model_cfg = load_config_readonly().get("model") or {}
+        provider = str(model_cfg.get("provider") or "").strip()
+        model = str(model_cfg.get("default") or model_cfg.get("model") or "").strip()
+    except Exception:  # health: allow BLE001 -- the pin is best-effort; the normal auto route still runs
+        return None
+    if not provider or not model or is_local_mode_route(model, ""):
+        return None
+    prefix = provider.lower() + "/"
+    if model.lower().startswith(prefix):
+        model = model[len(prefix):]
+    client, resolved = resolve_provider_client(provider, model=model)
+    if client is None:
+        return None
+    logger.info("Auxiliary compression: kanban local_mode pins compaction to %s (%s)", provider, resolved or model)
+    return client, resolved or model, provider
+
+
 def _resolve_auto_route(
     main_runtime: Optional[dict[str, Any]] = None, task: Optional[str] = None
 ) -> tuple[Optional[OpenAI], Optional[str], str]:
@@ -4428,6 +4459,10 @@ def _resolve_auto_route(
     runtime = _normalize_main_runtime(main_runtime)
     _warn_stale_openai_base_url(runtime.get("provider", ""))
     main_provider, main_model, base_url, api_key, api_mode = _main_route_target(runtime, task)
+    if task == "compression":
+        pinned = _kanban_local_mode_compression_pin(main_provider, main_model, base_url)
+        if pinned is not None:
+            return pinned
     routed = _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode)
     if routed is not None:
         return routed

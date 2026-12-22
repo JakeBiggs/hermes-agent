@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from fastapi import (
-    APIRouter, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
+    APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -1149,15 +1149,106 @@ def _load_config_or_empty() -> dict:
         return {}
 
 
+# Local mode (local patch, 21 Dec 2026): kanban.local_mode routes cards assigned to the worker
+# profiles onto the local model server behind the CT 102 ssh tunnel. The model/base_url mirror
+# hermes_cli/kanban_worker_preflight.py (the copy the per-spawn worker client reads when it stamps
+# the card's route): kanban.local_mode_model/_provider/_base_url in the DEFAULT profile's
+# config.yaml when set, else these defaults (Strata's Qwen4 IQ3_XXS build on 8082). The flag lives
+# in the DEFAULT profile's config.yaml only.
+_LOCAL_MODE_MODEL = "qwen4-35b-a3b-custom-qwen4-iq3xxs"
+_LOCAL_MODE_BASE_URL = "http://127.0.0.1:8082/v1"
+_LOCAL_MODE_PROBE_TIMEOUT_SECONDS = 1.5
+
+
+def _probe_local_model_server(base_url: str = _LOCAL_MODE_BASE_URL,
+                              timeout: float = _LOCAL_MODE_PROBE_TIMEOUT_SECONDS) -> bool:
+    """``GET {base_url}/models`` answers 2xx within *timeout*; anything else is False, never raises.
+
+    Runs in a worker thread so a black-holed tunnel cannot hold the request past the
+    timeout: the future's own deadline is the wall-clock budget for the whole probe.
+    """
+    from urllib.parse import urlsplit
+    parts = urlsplit(base_url)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = (parts.path.rstrip("/") or "") + "/models"
+
+    def _probe() -> bool:
+        import http.client
+        conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=timeout)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            response.read(1)
+            return 200 <= int(response.status) < 300
+        finally:
+            conn.close()
+
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kanban-local-probe")
+    try:
+        return bool(pool.submit(_probe).result(timeout=timeout))
+    except Exception:
+        return False
+    finally:
+        pool.shutdown(wait=False)
+
+
+def _local_mode_state(cfg: Optional[dict] = None) -> dict:
+    cfg = _load_config_or_empty() if cfg is None else cfg
+    kanban_cfg = cfg.get("kanban") if isinstance(cfg, dict) else None
+    kanban_cfg = kanban_cfg if isinstance(kanban_cfg, dict) else {}
+    enabled = kanban_cfg.get("local_mode") is True
+
+    def pick(key, default):
+        value = kanban_cfg.get(key)
+        return value.strip() if isinstance(value, str) and value.strip() else default
+
+    model = pick("local_mode_model", _LOCAL_MODE_MODEL)
+    base_url = pick("local_mode_base_url", _LOCAL_MODE_BASE_URL)
+    return {"enabled": bool(enabled), "model": model,
+            "base_url": base_url, "reachable": _probe_local_model_server(base_url)}
+
+
 @router.get("/config")
 def get_config():
-    """Kanban dashboard preferences from the ``dashboard.kanban`` config section."""
-    k_cfg = (_load_config_or_empty().get("dashboard") or {}).get("kanban") or {}
+    """Kanban dashboard preferences from the ``dashboard.kanban`` config section, plus local mode."""
+    cfg = _load_config_or_empty()
+    k_cfg = (cfg.get("dashboard") or {}).get("kanban") or {}
     return {
         "default_tenant": k_cfg.get("default_tenant") or "",
         "lane_by_profile": bool(k_cfg.get("lane_by_profile", True)),
         "include_archived_by_default": bool(k_cfg.get("include_archived_by_default", False)),
-        "render_markdown": bool(k_cfg.get("render_markdown", True))}
+        "render_markdown": bool(k_cfg.get("render_markdown", True)),
+        "local_mode": _local_mode_state(cfg)}
+
+
+@router.patch("/config")
+async def patch_config(request: Request):
+    """Partial update of the kanban prefs: ``{"local_mode": true|false}`` only, 400 otherwise."""
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    unknown = sorted(str(key) for key in payload if key != "local_mode")
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"unknown config key(s): {', '.join(unknown)}")
+    if "local_mode" not in payload:
+        raise HTTPException(status_code=400, detail="no updatable key in body (expected local_mode)")
+    if type(payload["local_mode"]) is not bool:
+        raise HTTPException(status_code=400, detail="local_mode must be a boolean")
+    with _errors_to_500("failed to load config"):
+        from hermes_cli.config import load_config, save_config
+        cfg = load_config() or {}
+    kanban_section = cfg.get("kanban")
+    if not isinstance(kanban_section, dict):
+        kanban_section = cfg["kanban"] = {}
+    kanban_section["local_mode"] = payload["local_mode"]
+    with _errors_to_500("failed to save config"):
+        save_config(cfg)
+    return get_config()  # the full GET shape, re-probing reachability
 
 
 # --- Home-channel subscriptions (per-task, per-platform toggles) -------------
