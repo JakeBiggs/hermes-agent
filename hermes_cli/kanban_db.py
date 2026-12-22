@@ -421,6 +421,48 @@ def current_board_path() -> Path:
     return kanban_home() / "kanban" / "current"
 
 
+def _board_for_cwd_project() -> Optional[str]:
+    """Board of the Hermes project whose folder contains cwd (local patch).
+
+    Lets ``hermes kanban`` default to the board of the project you are "in"
+    (your shell cwd) instead of the global ``current`` pointer. The board
+    whose metadata.project_id names that project is the single source of
+    truth; project.board_slug is not consulted.
+    """
+    try:
+        cwd = Path.cwd().resolve()
+    except Exception:
+        return None
+    try:
+        from hermes_cli import projects_db as pdb
+        from hermes_cli import kanban_db_boards as _kbd
+        with pdb.connect_closing() as pconn:
+            projects = pdb.list_projects(pconn, include_archived=False)
+        best = None
+        best_len = -1
+        for proj in projects:
+            paths = [f.path for f in (proj.folders or [])]
+            if proj.primary_path:
+                paths.append(proj.primary_path)
+            for path in paths:
+                try:
+                    rp = Path(path).resolve()
+                except Exception:
+                    continue
+                if rp == cwd or rp in cwd.parents:
+                    if len(str(rp)) > best_len:
+                        best = proj
+                        best_len = len(str(rp))
+        if best is None:
+            return None
+        for b in _kbd.list_boards(include_archived=False):
+            if (b.get("project_id") or "") == best.id and b.get("slug"):
+                return b["slug"]
+        return None
+    except Exception:
+        return None
+
+
 def get_current_board() -> str:
     """Active slug: context override -> ``HERMES_KANBAN_BOARD`` -> ``<root>/kanban/current``
     (only while that board exists) -> ``DEFAULT_BOARD``. A malformed/stale slug
@@ -448,6 +490,12 @@ def get_current_board() -> str:
         found = _existing(candidate)
         if found:
             return found
+    try:
+        found = _board_for_cwd_project()
+        if found:
+            return found
+    except Exception:
+        pass
     try:
         f = current_board_path()
         if f.exists():
