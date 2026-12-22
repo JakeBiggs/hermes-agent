@@ -1710,20 +1710,13 @@ def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
     memory-derived default. All config-parsing callers route through this so
     both paths agree.
 
-    kanban.local_mode (local patch, 21 Dec 2026): while the default profile's
-    flag is true the host runs ONE worker at a time, so the local llama-server
-    is never asked to serve two turns at once. The overlay is computed here and
-    kanban.max_in_progress stays untouched, applying again unchanged when local
-    mode is off. The gateway reads this on its next restart (its dispatcher
-    module is already imported); the CLI dispatch command and the worker client
-    read it fresh.
+    kanban.local_mode (local patch, 21 Dec 2026; revised 22 Dec 2026): the
+    single-local-worker limit is enforced in run_dispatch_tick by counting
+    running workers assigned to kanban_worker_preflight.LOCAL_MODE_PROFILES
+    only. A host-wide cap of 1 deadlocked any cloud orchestrator card against
+    its own local children (the orch card held the only slot while waiting on
+    web-dev cards that could never spawn).
     """
-    try:
-        from hermes_cli.kanban_worker_preflight import local_mode_enabled
-        if local_mode_enabled():
-            return 1
-    except Exception:  # health: allow BLE001 -- a broken local-mode read must never disturb the old cap
-        pass
     if configured is not None:
         return configured
     return derive_default_max_in_progress()
@@ -1795,6 +1788,66 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
             other = _kbc.connect(board=slug)
             try:
                 total += count_running_tasks(other)
+            finally:
+                with contextlib.suppress(Exception):
+                    other.close()
+        except Exception:
+            continue
+    return total
+
+
+def _local_mode_running_profiles() -> frozenset:
+    """Assignees whose workers run on the local model while kanban.local_mode is on
+    (empty when local mode is off). Used for the single-local-worker limit."""
+    try:
+        from hermes_cli.kanban_worker_preflight import local_mode_enabled, LOCAL_MODE_PROFILES
+        if local_mode_enabled():
+            return frozenset(LOCAL_MODE_PROFILES)
+    except Exception:  # health: allow BLE001 -- a broken local-mode read never caps dispatch
+        pass
+    return frozenset()
+
+
+def count_running_local_tasks(conn: sqlite3.Connection, profiles: frozenset) -> int:
+    if not profiles:
+        return 0
+    marks = ",".join("?" for _ in profiles)
+    query = (
+        "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND assignee IN ("
+        + marks + ")"
+    )
+    try:
+        return int(conn.execute(query, tuple(profiles)).fetchone()[0])
+    except Exception:
+        return 0
+
+
+def count_running_local_tasks_other_boards(board: Optional[str] = None, profiles: frozenset = frozenset()) -> int:
+    """count_running_local_tasks across every board EXCEPT ``board`` (same
+    board-resolution rules as count_running_tasks_other_boards)."""
+    if not profiles:
+        return 0
+    try:
+        current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
+    except Exception:
+        current_path = None
+    try:
+        boards = _kb.list_boards(include_archived=False)
+    except Exception:
+        return 0
+    total = 0
+    for meta in boards:
+        slug = meta.get("slug") or _kb.DEFAULT_BOARD
+        try:
+            path = _kb.kanban_db_path(board=slug).expanduser()
+            resolved = str(path.resolve())
+            if current_path is not None and resolved == current_path:
+                continue
+            if not path.exists():
+                continue
+            other = _kbc.connect(board=slug)
+            try:
+                total += count_running_local_tasks(other, profiles)
             finally:
                 with contextlib.suppress(Exception):
                     other.close()
@@ -2238,6 +2291,16 @@ def _dispatch_once_locked(
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
+    # kanban.local_mode (local patch, 22 Dec 2026): at most ONE local-profile
+    # worker (web-dev/coder/game-dev) at a time so the single local model server
+    # never serves two turns at once. Cloud workers (e.g. an orch card) do not
+    # count against this limit -- a host-wide cap of 1 deadlocked orchestration
+    # (the orch card held the only slot while its web-dev children waited).
+    local_profiles = _local_mode_running_profiles()
+    local_running = 0
+    if local_profiles:
+        local_running = (count_running_local_tasks(conn, local_profiles)
+                         + count_running_local_tasks_other_boards(board, local_profiles))
     spawned = 0
     for row in ready_rows:
         if ready_budget is not None and spawned >= ready_budget:
@@ -2247,8 +2310,12 @@ def _dispatch_once_locked(
             row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
             if not row_assignee:
                 continue
+        if local_profiles and row_assignee in local_profiles and local_running >= 1:
+            continue
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
+            if row_assignee in local_profiles:
+                local_running += 1
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
@@ -2260,8 +2327,12 @@ def _dispatch_once_locked(
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
+        if local_profiles and row["assignee"] in local_profiles and local_running >= 1:
+            continue
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
+            if row["assignee"] in local_profiles:
+                local_running += 1
     return result
 
 
