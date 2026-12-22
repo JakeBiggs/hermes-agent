@@ -1247,6 +1247,20 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
                 f"Context compression summary was truncated ({_TRUNCATED_SUMMARY_MARKER}): generation hit the output "
                 f"token cap and the summary is incomplete {where}"
             )
+        # (local patch, 22 Dec 2026; moved from context_compressor.py in the 30 Dec rebase) A local
+        # qwen summarizer with thinking disabled can answer the structured-summary prompt with a
+        # stray tool-call fragment or a bare heading instead of the requested sections. The body
+        # is non-empty and finish_reason is "stop", so the guards above let it through and it would
+        # become the checkpoint, silently wiping the compacted turns. The prompt always asks for
+        # "## " sections; reject a body with none (or implausibly short) like an empty body so it
+        # goes through the main-model retry instead of being committed. Scoped to the qwen route
+        # only: upstream's compaction tests script short sectioned summaries for fake models and
+        # expect them accepted.
+        _guard_model = (_aux_model or self.summary_model or self.model or "").lower()
+        if "qwen" in _guard_model and (len(content.strip()) < 200 or "## " not in content):
+            raise RuntimeError(
+                f"Context compression summary unusable (no sections / too short, {len(content.strip())} chars) {where}"
+            )
         return content
 
     def _user_language_reference(self, messages: list[dict[str, Any]]) -> str:
