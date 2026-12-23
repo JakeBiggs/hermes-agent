@@ -263,6 +263,38 @@ def _placeholders(ids: list) -> str:
     return ",".join(["?"] * len(ids))
 
 
+def _replanning_map(conn: sqlite3.Connection, task_ids: list) -> dict[str, dict]:
+    """``{card id: {replan_id, title, status}}`` for cards whose latest ``replan_filed`` event
+    points at a REPLAN card that still exists and is not archived. The local-mode replan loop
+    files that card when a worker step gives up; the UI shows the blocked card as
+    ``replanning`` instead of just ``blocked`` (local patch, 23 Dec 2026)."""
+    ids = [t for t in (task_ids or []) if t]
+    if not ids:
+        return {}
+    try:
+        rows = conn.execute(
+            f"SELECT task_id, payload FROM task_events WHERE kind = 'replan_filed' "
+            f"AND task_id IN ({_placeholders(ids)}) ORDER BY id DESC", tuple(ids)).fetchall()
+    except Exception:
+        return {}
+    out: dict[str, dict] = {}
+    for row in rows:
+        tid = row["task_id"]
+        if tid in out:
+            continue
+        try:
+            replan_id = (json.loads(row["payload"] or "{}") or {}).get("replan")
+        except (TypeError, ValueError):
+            continue
+        if not replan_id:
+            continue
+        r = conn.execute("SELECT id, title, status FROM tasks WHERE id = ?", (replan_id,)).fetchone()
+        if r is None or r["status"] == "archived":
+            continue
+        out[tid] = {"replan_id": r["id"], "title": r["title"], "status": r["status"]}
+    return out
+
+
 def _compute_task_diagnostics(conn: sqlite3.Connection, task_ids: Optional[list[str]] = None) -> dict[str, list[dict]]:
     """``{task_id: [diagnostic_dict, ...]}`` (tasks with none omitted) via three aggregate
     queries (tasks, events, runs) — slurps the board; paginate if profiling shows a hotspot."""
@@ -391,6 +423,7 @@ def get_board(
         # One query for the active run's start per card (avoids N+1); the run
         # clock ticks from this, not the task's first-ever start.
         run_start_map = kanban_db.current_run_started_ats(conn, [t.id for t in tasks])
+        replan_map = _replanning_map(conn, [t.id for t in tasks])
         for t in tasks:
             full = summary_map.get(t.id)
             if compact:
@@ -405,6 +438,8 @@ def get_board(
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
             _attach_diagnostics(d, diagnostics_per_task.get(t.id))
+            if t.id in replan_map:
+                d["replan"] = replan_map[t.id]
             columns[t.status if t.status in columns else "todo"].append(d)
 
         # Queue lanes keep the list_tasks dispatch order; the done column is
@@ -474,6 +509,9 @@ def get_task(
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))
         _attach_diagnostics(task_d, _compute_task_diagnostics(conn, task_ids=[task_id]).get(task_id) or [])
+        rp = _replanning_map(conn, [task_id]).get(task_id)
+        if rp:
+            task_d["replan"] = rp
         return {
             "task": task_d,
             "comments": [asdict(c) for c in kanban_db.list_comments(conn, task_id)],

@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import signal
@@ -31,6 +32,8 @@ from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_lo
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
+
+logger = logging.getLogger(__name__)
 
 
 from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
@@ -1804,16 +1807,21 @@ def _local_mode_running_profiles() -> frozenset:
     return frozenset()
 
 
-def count_running_local_tasks(conn: sqlite3.Connection, profiles: frozenset) -> int:
+def count_running_local_tasks(conn: sqlite3.Connection, profiles: frozenset = frozenset()) -> int:
+    """Running cards whose worker is on the local-mode route, by the shared route predicate
+    (kanban_worker_preflight.local_mode_task_route). ``profiles`` empty means local mode is
+    off -> 0. The assignee alone is not enough: a web-dev card carrying its own cloud model
+    override (e.g. a DeepSeek baseline card) is NOT a local worker and must not hold the
+    single local slot (local patch, 23 Dec 2026)."""
     if not profiles:
         return 0
-    marks = ",".join("?" for _ in profiles)
-    query = (
-        "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND assignee IN ("
-        + marks + ")"
-    )
     try:
-        return int(conn.execute(query, tuple(profiles)).fetchone()[0])
+        from hermes_cli.kanban_worker_preflight import local_mode_task_route, local_mode_target
+        target = local_mode_target()
+        rows = conn.execute(
+            "SELECT assignee, model_override, provider_override FROM tasks WHERE status = 'running'"
+        ).fetchall()
+        return sum(1 for row in rows if local_mode_task_route(row, target))
     except Exception:
         return 0
 
@@ -2149,7 +2157,7 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, model_override, provider_override FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -2231,6 +2239,15 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # kanban.local_mode (local patch, 23 Dec 2026): the replan loop. Finishes plain work:
+    # done REPLAN cards get their failed card re-linked to the last new card and archived;
+    # a step that gave up gets a REPLAN card for the planner. No-op outside local mode.
+    if not dry_run:
+        try:
+            from hermes_cli.kanban_replan import replan_tick
+            replan_tick(conn, board=board)
+        except Exception:
+            logger.exception("kanban dispatcher: replan phase failed on board %s", board)
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2277,16 +2294,28 @@ def _dispatch_once_locked(
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
-    # kanban.local_mode (local patch, 22 Dec 2026): at most ONE local-profile
-    # worker (web-dev/coder/game-dev) at a time so the single local model server
-    # never serves two turns at once. Cloud workers (e.g. an orch card) do not
-    # count against this limit -- a host-wide cap of 1 deadlocked orchestration
-    # (the orch card held the only slot while its web-dev children waited).
+    # kanban.local_mode (local patch, 22 Dec 2026; shared route predicate 23 Dec 2026): at
+    # most ONE local-route worker at a time so the single local model server never serves
+    # two turns at once. "Local" is the shared predicate
+    # kanban_worker_preflight.local_mode_task_route: a card carrying its own cloud model
+    # override (e.g. a DeepSeek solo card on web-dev) is cloud-routed and does not hold the
+    # slot. Cloud workers (e.g. an orch card) do not count against this limit -- a host-wide
+    # cap of 1 deadlocked orchestration (the orch card held the only slot while its web-dev
+    # children waited).
     local_profiles = _local_mode_running_profiles()
     local_running = 0
+    local_route = None
     if local_profiles:
         local_running = (count_running_local_tasks(conn, local_profiles)
                          + count_running_local_tasks_other_boards(board, local_profiles))
+        try:
+            from hermes_cli.kanban_worker_preflight import local_mode_task_route, local_mode_target
+            local_target = local_mode_target()
+
+            def local_route(row):
+                return local_mode_task_route(row, local_target)
+        except Exception:  # a broken local-mode read never caps dispatch
+            local_route = None
     spawned = 0
     for row in ready_rows:
         if ready_budget is not None and spawned >= ready_budget:
@@ -2296,11 +2325,11 @@ def _dispatch_once_locked(
             row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
             if not row_assignee:
                 continue
-        if local_profiles and row_assignee in local_profiles and local_running >= 1:
+        if local_route is not None and local_running >= 1 and local_route(row):
             continue
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
-            if row_assignee in local_profiles:
+            if local_route is not None and local_route(row):
                 local_running += 1
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
@@ -2313,11 +2342,11 @@ def _dispatch_once_locked(
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
-        if local_profiles and row["assignee"] in local_profiles and local_running >= 1:
+        if local_route is not None and local_running >= 1 and local_route(row):
             continue
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
-            if row["assignee"] in local_profiles:
+            if local_route is not None and local_route(row):
                 local_running += 1
     return result
 

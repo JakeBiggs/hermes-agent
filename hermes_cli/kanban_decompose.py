@@ -96,6 +96,30 @@ No preamble, no closing remarks, no code fences. Output only the JSON object.
 """
 
 
+_LOCAL_SIZING_RULES = """
+
+LOCAL WORKER SIZING (local mode is on - local patch, 23 Dec 2026): your children run on a
+small local model with a short time budget. Each child task must be finishable in ONE
+worker run: one file or one function/section, one clear acceptance check, roughly 30-60
+lines of change. NEVER make one child a whole-file rewrite ("rewrite <file>") - split it
+by section or behaviour, each piece leaving the check green. A task that needs more than
+that must be a fanout, not fanout=false.
+"""
+
+
+def _system_prompt() -> str:
+    """The decomposer prompt; local mode appends the worker-sizing rules so the first plan
+    is already sized for one local worker run (the replan loop is the safety net, not the
+    mechanism)."""
+    try:
+        from hermes_cli.kanban_worker_preflight import local_mode_enabled
+        if local_mode_enabled():
+            return _SYSTEM_PROMPT + _LOCAL_SIZING_RULES
+    except Exception:
+        pass
+    return _SYSTEM_PROMPT
+
+
 _USER_TEMPLATE = """Task id: {task_id}
 Title: {title}
 Body:
@@ -326,7 +350,7 @@ def decompose_task(
 
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(
-        "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
+        "decompose", task_id, aux_task="kanban_decomposer", system=_system_prompt(),
         user=_USER_TEMPLATE.format(
             **_task_prompt_fields(task),
             roster=_format_roster(routing.roster),

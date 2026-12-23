@@ -31,7 +31,7 @@ def local_mode_config_path():
     return get_default_hermes_root() / "config.yaml"
 
 
-def _local_mode_kanban_cfg() -> dict:
+def kanban_config() -> dict:
     """The default profile's ``kanban`` section, or {} when it cannot be read."""
     try:
         from hermes_cli.config_backend import ConfigBackendUnavailable
@@ -46,11 +46,15 @@ def _local_mode_kanban_cfg() -> dict:
     return kanban if isinstance(kanban, dict) else {}
 
 
+# Back-compat alias: the section reader was private until kanban_replan shared it.
+_local_mode_kanban_cfg = kanban_config
+
+
 def local_mode_enabled() -> bool:
     """True only when the default profile's ``kanban.local_mode`` is the boolean True; any read
     failure (including an unavailable config backend) answers False so dispatch keeps its old caps."""
     try:
-        return _local_mode_kanban_cfg().get("local_mode") is True
+        return kanban_config().get("local_mode") is True
     except Exception:
         return False
 
@@ -59,7 +63,7 @@ def local_mode_target() -> dict:
     """The route cards are stamped with: ``kanban.local_mode_model`` / ``_provider`` / ``_base_url``
     in the DEFAULT profile's config.yaml when set, else the LOCAL_MODE_* constants (Strata's Qwen4
     IQ3_XXS build on the 8082 tunnel). Switching lanes is a config edit, no code change."""
-    kanban = _local_mode_kanban_cfg()
+    kanban = kanban_config()
 
     def pick(key, default):
         value = kanban.get(key)
@@ -94,6 +98,37 @@ def local_mode_overrides(assignee, model_override, reasoning_effort) -> dict | N
         effort = LOCAL_MODE_REASONING_EFFORT
     target = local_mode_target()
     return {"model": target["model"], "provider": target["provider"], "reasoning_effort": effort}
+
+
+def task_field(task, name, default=None):
+    """One column of a sqlite3.Row, dict, or Task dataclass."""
+    try:
+        return task[name]
+    except (KeyError, IndexError, TypeError):
+        return getattr(task, name, default)
+
+
+def local_mode_task_route(task, target) -> bool:
+    """Whether this card's worker runs on the local-mode target, given an already-read target.
+
+    One predicate for the spawn routing, the single-local-worker cap and the replan hook,
+    so they can never disagree: a card that pins the local model or provider is local; a card
+    with any other override (a paid model, e.g. a DeepSeek baseline card) is not; a card with
+    no override is local exactly when its assignee is a local worker profile.
+    """
+    model = str(task_field(task, "model_override") or "").strip()
+    provider = str(task_field(task, "provider_override") or "").strip()
+    if model or provider:
+        return ((bool(model) and model == target["model"])
+                or (bool(provider) and provider == target["provider"]))
+    return str(task_field(task, "assignee") or "").strip().lower() in LOCAL_MODE_PROFILES
+
+
+def local_mode_route_for_task(task) -> bool:
+    """``local_mode_task_route`` behind the local_mode_enabled() gate (False outside local mode)."""
+    if not local_mode_enabled():
+        return False
+    return local_mode_task_route(task, local_mode_target())
 
 
 def task_model(task, config) -> tuple[str, bool]:
