@@ -741,6 +741,25 @@ class GatewayTurnHygieneMixin:
             # Default executor (NOT self._get_executor): a hung summary must never occupy an
             # agent-work slot. MUST run in the caller's contextvars (multiplex secret scope).
             attempt.commit_fence = _hyg_commit_fence
+            def _hyg_compress_with_accounting():
+                # LOCAL PATCH: this detached compressor runs outside an agent turn, so no accounting
+                # context is published and record_aux_usage() drops the summary call's tokens. Publish
+                # the session accounting context for the duration of the compression so the aux
+                # (task="compression") usage lands in session_model_usage.
+                from agent.aux_accounting import reset_accounting_context, set_accounting_context
+                from agent.agent_init_session import writer_interface
+                _acct = set_accounting_context(
+                    getattr(_hyg_agent, "_session_db", None), session_entry.session_id,
+                    persistence=writer_interface(getattr(_hyg_agent, "persistence", None),
+                                                 getattr(_hyg_agent, "_session_db", None)))
+                try:
+                    return _hyg_agent._compress_context(
+                        _hyg_msgs, "", approx_tokens=plan.approx_tokens, commit_fence=_hyg_commit_fence,
+                        task_id=session_entry.session_id or "default", trigger="gateway_hygiene",
+                    )
+                finally:
+                    reset_accounting_context(_acct)
+
             attempt.future = loop.run_in_executor(
                 None,
                 # But it MUST run inside the caller's contextvars: under multiplex_profiles the profile
@@ -750,10 +769,7 @@ class GatewayTurnHygieneMixin:
                 # lossy truncation (#100849 bundle).
                 copy_context().run,
                 # task_id = the live turn's dedup bucket (session row id), never "" (= reset every task).
-                lambda: _hyg_agent._compress_context(
-                    _hyg_msgs, "", approx_tokens=plan.approx_tokens, commit_fence=_hyg_commit_fence,
-                    task_id=session_entry.session_id or "default", trigger="gateway_hygiene",
-                ),
+                _hyg_compress_with_accounting,
             )
             # Register the live worker with shutdown NOW, not only once it is deferred: the default
             # executor is outside self._executor's quiesce, so an untracked in-flight summary would let
