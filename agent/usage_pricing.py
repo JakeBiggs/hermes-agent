@@ -223,6 +223,10 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
         ("deepseek-flash", "deepseek-v4-flash", "deepseek-chat", "deepseek-reasoner"): ("0.15", "0.60", "0.003"),
         "deepseek-v4-pro": ("0.66", "1.98", "0.022"),
     }),
+    # LOCAL PATCH: the deepseek rates above are DeepSeek's OFF-PEAK list rates. DeepSeek bills
+    # 2x during weekday peak hours (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri). estimate_usage_cost
+    # prices a call at off-peak; apply the multiplier when the call lands in a peak window.
+    # (Chinese public holidays are also off-peak but are not modelled.)
     ("google", "https://ai.google.dev/gemini-api/docs/pricing", "google-pricing-2026-11-18", {
         "gemini-4-neon": ("3.00", "15.00", "0.15"),
     }),
@@ -798,6 +802,23 @@ def _unknown_cost(source: CostSource, *notes: str) -> CostResult:
     return CostResult(amount_usd=None, status="unknown", source=source, label="n/a", notes=notes)
 
 
+_DEEPSEEK_PEAK_UTC_MINUTES = ((60, 240), (360, 600))  # 01:00-04:00, 06:00-10:00 UTC
+
+
+def deepseek_peak_multiplier(at: Optional[float] = None) -> Decimal:
+    """2 inside DeepSeek's weekday peak windows (UTC), else 1. LOCAL PATCH."""
+    import time as _time
+    ts = _time.time() if at is None else at
+    dt = datetime.fromtimestamp(ts, UTC)
+    if dt.weekday() >= 5:
+        return Decimal(1)
+    minute_of_day = dt.hour * 60 + dt.minute
+    for start, end in _DEEPSEEK_PEAK_UTC_MINUTES:
+        if start <= minute_of_day < end:
+            return Decimal(2)
+    return Decimal(1)
+
+
 def estimate_usage_cost(
     model_name: str, usage: CanonicalUsage, *, provider: Optional[str] = None,
     base_url: Optional[str] = None, api_key: Optional[str] = None,
@@ -853,6 +874,11 @@ def estimate_usage_cost(
         amount += Decimal(usage.request_count) * entry.request_cost
 
     notes: list[str] = []
+    if route.provider == "deepseek":
+        _peak_mult = deepseek_peak_multiplier()
+        if _peak_mult != 1:
+            amount *= _peak_mult
+            notes.append("deepseek peak-hour rate x2 (01:00-04:00 / 06:00-10:00 UTC Mon-Fri)")
     status: CostStatus = "estimated"
     label = format_cost_label(amount)
     if entry.source == "none" and amount == _ZERO:
