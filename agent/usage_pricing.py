@@ -900,6 +900,23 @@ def _usage_charges(usage: CanonicalUsage, entry: PricingEntry) -> tuple[dict[str
     return charges, None
 
 
+_DEEPSEEK_PEAK_UTC_MINUTES = ((60, 240), (360, 600))  # 01:00-04:00, 06:00-10:00 UTC
+
+
+def deepseek_peak_multiplier(at: Optional[float] = None) -> Decimal:
+    """2 inside DeepSeek's weekday peak windows (UTC), else 1. LOCAL PATCH."""
+    import time as _time
+    ts = _time.time() if at is None else at
+    dt = datetime.fromtimestamp(ts, UTC)
+    if dt.weekday() >= 5:
+        return Decimal(1)
+    minute_of_day = dt.hour * 60 + dt.minute
+    for start, end in _DEEPSEEK_PEAK_UTC_MINUTES:
+        if start <= minute_of_day < end:
+            return Decimal(2)
+    return Decimal(1)
+
+
 def estimate_usage_cost(
     model_name: str, usage: CanonicalUsage, *, provider: Optional[str] = None,
     base_url: Optional[str] = None, api_key: Optional[str] = None,
@@ -942,6 +959,11 @@ def estimate_usage_cost(
     amount = sum(charges.values(), _ZERO)
 
     notes: list[str] = []
+    if route.provider == "deepseek":
+        _peak_mult = deepseek_peak_multiplier()
+        if _peak_mult != 1:
+            amount *= _peak_mult
+            notes.append("deepseek peak-hour rate x2 (01:00-04:00 / 06:00-10:00 UTC Mon-Fri)")
     status: CostStatus = "estimated"
     label = format_cost_label(amount)
     if entry.source == "none" and amount == _ZERO:
