@@ -3251,6 +3251,20 @@ def redact_review_value(value: Any) -> Any:
     return value
 
 
+def _board_reviewer_default() -> Optional[str]:
+    """Per-board reviewer profile (board.json "reviewer"), if set and installed."""
+    try:
+        from hermes_cli import kanban_db_boards as _boards
+        from hermes_cli.profiles import profile_exists
+        meta = _boards.read_board_metadata(get_current_board()) or {}
+        who = str(meta.get("reviewer") or "").strip()
+        if who and profile_exists(who):
+            return who
+    except Exception:
+        pass
+    return None
+
+
 def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
@@ -3308,7 +3322,12 @@ def request_review(
                     "(worker ownership) or force=True (explicit operator "
                     "override) instead of clearing the live run's claim",
                 )
-            if reviewer is None:
+            board_reviewer = _board_reviewer_default()
+            if board_reviewer:
+                # board.json "reviewer" pins this board's reviewer: it wins over
+                # the worker-supplied reviewer= and the re-review provenance.
+                reviewer = board_reviewer
+            elif reviewer is None:
                 reviewer = _prior_reviewer(conn, task_id)
                 if reviewer is False:
                     return _ret(

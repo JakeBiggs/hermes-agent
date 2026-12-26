@@ -153,12 +153,16 @@ def _task_prompt_fields(task: kb.Task) -> dict[str, str]:
 
 
 def _call_aux(verb: str, task_id: str, *, aux_task: str, system: str, user: str,
-              max_tokens: int, timeout: int, log: logging.Logger = logger) -> tuple[Optional[str], str]:
+              max_tokens: int, timeout: int, log: logging.Logger = logger,
+              overrides: Optional[dict] = None) -> tuple[Optional[str], str]:
     """One auxiliary LLM call; ``(reply_text, "")`` or ``(None, reason)``.
 
     ``call_llm`` applies all ``auxiliary.<aux_task>.*`` config (provider/model/
     base_url, extra_body, reasoning_effort, retries). Imported lazily so a
     missing aux client degrades to a skip instead of an import-time crash.
+    ``overrides`` is a per-call ``{provider, model, base_url}`` override (a
+    board's board.json "decomposer" block); it wins over the aux task config
+    for this one call.
     """
     try:
         from agent.auxiliary_client import call_llm
@@ -176,12 +180,20 @@ def _call_aux(verb: str, task_id: str, *, aux_task: str, system: str, user: str,
         # Route through call_llm so auxiliary.triage_specifier.* config (provider/model/base_url,
         # extra_body, reasoning_effort, retries) all apply — the direct-create path dropped extra_body
         # (#35566).
+        call_kwargs: dict = {}
+        if overrides and isinstance(overrides.get("provider"), str) and overrides["provider"].strip():
+            call_kwargs["provider"] = overrides["provider"].strip()
+            for key in ("model", "base_url"):
+                val = overrides.get(key)
+                if isinstance(val, str) and val.strip():
+                    call_kwargs[key] = val.strip()
         resp = call_llm(
             task=aux_task,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             temperature=0.3,
             max_tokens=max_tokens,
             timeout=timeout,
+            **call_kwargs,
         )
     except Exception as exc:
         suffix = " — skipping" if verb == "specify" else ""

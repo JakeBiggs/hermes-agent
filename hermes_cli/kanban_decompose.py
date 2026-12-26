@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
@@ -44,8 +44,12 @@ matching profile from the available roster.
 
 You will be given:
   - The original task title and body
+  - The board context: the board's name, description and repo path - what this
+    project actually is (engine, language, layout). Match the assignee you pick
+    and the file names/extensions you write into each child body to that
+    project, not to a guess.
   - The list of available profiles (each with name + description)
-  - The fallback "default_assignee" used when no profile fits
+  - The board's "default_assignee" (the fallback worker when no profile fits)
 
 Output a single JSON object with this exact shape:
 
@@ -121,6 +125,7 @@ def _system_prompt() -> str:
 
 
 _USER_TEMPLATE = """Task id: {task_id}
+Board: {board_context}
 Title: {title}
 Body:
 {body}
@@ -219,13 +224,39 @@ def _normalize_assignee_choice(assignee: object, *, default_assignee: str, valid
 
 @dataclass
 class _Routing:
-    """Config-derived routing context for one decomposition."""
+    """Config- and board-derived routing context for one decomposition."""
 
     orchestrator: str
     default_assignee: str
     auto_promote: bool
     roster: list[dict]
     valid_names: set[str]
+    board_context: str = ""
+    decomposer: dict = field(default_factory=dict)
+
+
+def _current_board_meta() -> dict:
+    """board.json for the board this decomposition runs on (never raises)."""
+    try:
+        from hermes_cli import kanban_db_boards as _boards
+        return _boards.read_board_metadata(kb.get_current_board()) or {}
+    except Exception:
+        return {}
+
+
+def _board_context_line(meta: dict) -> str:
+    """One prompt line describing the board/project: name, description, repo."""
+    name = str(meta.get("name") or "").strip()
+    desc = str(meta.get("description") or "").strip()
+    repo = str(meta.get("default_workdir") or "").strip()
+    parts: list[str] = []
+    if name and desc:
+        parts.append(f"{name} - {desc}")
+    elif name or desc:
+        parts.append(name or desc)
+    if repo:
+        parts.append(f"repo: {repo}")
+    return "; ".join(parts) or "(no board description)"
 
 
 def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
@@ -236,12 +267,24 @@ def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
         cfg = {}
     kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
     roster, valid_names = _build_roster()
+    # Per-board settings (board.json, all optional): default_assignee overrides
+    # the global kanban.default_assignee as this board's fallback worker;
+    # decomposer is an optional {provider, model, base_url} override for this
+    # board's decompose call.
+    meta = _current_board_meta()
+    default_assignee = _resolve_profile_from_cfg(cfg, "default_assignee", fallback=root_assignee)
+    board_default = str(meta.get("default_assignee") or "").strip()
+    if board_default and board_default in valid_names:
+        default_assignee = board_default
+    decomposer = meta.get("decomposer")
     return _Routing(
         orchestrator=_resolve_profile_from_cfg(cfg, "orchestrator_profile", fallback=root_assignee),
-        default_assignee=_resolve_profile_from_cfg(cfg, "default_assignee", fallback=root_assignee),
+        default_assignee=default_assignee,
         auto_promote=bool(kanban_cfg.get("auto_promote_children", True)),
         roster=roster,
         valid_names=valid_names,
+        board_context=_board_context_line(meta),
+        decomposer=dict(decomposer) if isinstance(decomposer, dict) else {},
     )
 
 
@@ -355,8 +398,10 @@ def decompose_task(
             **_task_prompt_fields(task),
             roster=_format_roster(routing.roster),
             default_assignee=routing.default_assignee,
+            board_context=routing.board_context,
         ),
         max_tokens=4000, timeout=timeout or 180, log=logger,
+        overrides=routing.decomposer or None,
     )
     if raw is None:
         return DecomposeOutcome(task_id, False, reason)
