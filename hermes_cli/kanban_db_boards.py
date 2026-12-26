@@ -48,6 +48,10 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
         "default_workdir": None,
         # Project scope: new tasks inherit it (deterministic worktree + branch).
         "project_id": None,
+        # Per-board routing overrides (optional; read by the decomposer/review).
+        "default_assignee": None,
+        "decomposer": None,
+        "reviewer": None,
         "created_at": None,
         "archived": False,
     }
