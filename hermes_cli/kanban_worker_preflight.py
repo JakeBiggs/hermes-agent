@@ -133,6 +133,43 @@ def local_mode_route_for_task(task) -> bool:
     return local_mode_task_route(task, local_mode_target())
 
 
+# --- kanban.workspace_mode (local patch, 27 Dec 2026) ------------------------
+# How a repo board places its cards:
+#   "shared"   - the proven local pipeline (the xc eval boards): every card of the board runs in
+#                the board's OWN checkout (workspace_kind=dir on the board repo) and the plan is
+#                one ordered chain of cards. No branches, no merge step, so orch files NO merger
+#                card - the reviewer + replan loop are the whole gate. Cards see each other's
+#                commits (one worker at a time under local_mode's single-local-worker cap).
+#   "worktree" - the legacy isolated flow: every card gets its own worktree + branch and orch
+#                files ONE merger card to merge the branches into the target branch.
+# Read from the DEFAULT profile's kanban.workspace_mode; a board.json "workspace_mode" wins for
+# that board. Absent everywhere means "worktree" (the behaviour before this switch existed).
+WORKSPACE_MODES = ("shared", "worktree")
+
+
+def workspace_mode_for(board=None) -> str:
+    """``"shared"`` or ``"worktree"``: board.json workspace_mode, else kanban.workspace_mode."""
+    mode = ""
+    try:
+        from hermes_cli import kanban_db_boards as _boards
+        meta = _boards.read_board_metadata(board) or {}
+        value = meta.get("workspace_mode")
+        if isinstance(value, str):
+            mode = value.strip().lower()
+    except Exception:
+        mode = ""
+    if mode in WORKSPACE_MODES:
+        return mode
+    mode = ""
+    try:
+        value = kanban_config().get("workspace_mode")
+        if isinstance(value, str):
+            mode = value.strip().lower()
+    except Exception:
+        mode = ""
+    return mode if mode in WORKSPACE_MODES else "worktree"
+
+
 def task_model(task, config) -> tuple[str, bool]:
     """``(model, unresolved)`` the card runs: its ``--model`` (a card's ``--provider`` never comes
     without one); else the profile's own (``model.default``, the claimed welcome trial), the named

@@ -55,6 +55,9 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
         "default_assignee": None,
         "decomposer": None,
         "reviewer": None,
+        # "shared" (board checkout, chained cards, no merger) or "worktree" (per-card
+        # worktree + branch + merger card). None = inherit kanban.workspace_mode.
+        "workspace_mode": None,
         "created_at": None,
         "archived": False,
     }

@@ -1335,6 +1335,16 @@ def _local_mode_state(cfg: Optional[dict] = None) -> dict:
             "base_url": base_url, "reachable": _probe_local_model_server(base_url)}
 
 
+def _workspace_mode_state(cfg: Optional[dict] = None) -> str:
+    """``kanban.workspace_mode``: "shared" (board checkout, chain, no merger) or "worktree"."""
+    cfg = _load_config_or_empty() if cfg is None else cfg
+    kanban_cfg = cfg.get("kanban") if isinstance(cfg, dict) else None
+    kanban_cfg = kanban_cfg if isinstance(kanban_cfg, dict) else {}
+    value = kanban_cfg.get("workspace_mode")
+    mode = value.strip().lower() if isinstance(value, str) else ""
+    return mode if mode in ("shared", "worktree") else "worktree"
+
+
 @router.get("/config")
 def get_config():
     """Kanban dashboard preferences from the ``dashboard.kanban`` config section, plus local mode."""
@@ -1345,32 +1355,39 @@ def get_config():
         "lane_by_profile": bool(k_cfg.get("lane_by_profile", True)),
         "include_archived_by_default": bool(k_cfg.get("include_archived_by_default", False)),
         "render_markdown": bool(k_cfg.get("render_markdown", True)),
-        "local_mode": _local_mode_state(cfg)}
+        "local_mode": _local_mode_state(cfg),
+        "workspace_mode": _workspace_mode_state(cfg)}
 
 
 @router.patch("/config")
 async def patch_config(request: Request):
-    """Partial update of the kanban prefs: ``{"local_mode": true|false}`` only, 400 otherwise."""
+    """Partial update of the kanban prefs: ``{"local_mode": bool}`` and/or
+    ``{"workspace_mode": "shared"|"worktree"}``; anything else is 400."""
     try:
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="body must be a JSON object")
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="body must be a JSON object")
-    unknown = sorted(str(key) for key in payload if key != "local_mode")
+    unknown = sorted(str(key) for key in payload if key not in ("local_mode", "workspace_mode"))
     if unknown:
         raise HTTPException(status_code=400, detail=f"unknown config key(s): {', '.join(unknown)}")
-    if "local_mode" not in payload:
-        raise HTTPException(status_code=400, detail="no updatable key in body (expected local_mode)")
-    if type(payload["local_mode"]) is not bool:
+    if "local_mode" not in payload and "workspace_mode" not in payload:
+        raise HTTPException(status_code=400, detail="no updatable key in body (expected local_mode or workspace_mode)")
+    if "local_mode" in payload and type(payload["local_mode"]) is not bool:
         raise HTTPException(status_code=400, detail="local_mode must be a boolean")
+    if "workspace_mode" in payload and payload["workspace_mode"] not in ("shared", "worktree"):
+        raise HTTPException(status_code=400, detail="workspace_mode must be 'shared' or 'worktree'")
     with _errors_to_500("failed to load config"):
         from hermes_cli.config import load_config, save_config
         cfg = load_config() or {}
     kanban_section = cfg.get("kanban")
     if not isinstance(kanban_section, dict):
         kanban_section = cfg["kanban"] = {}
-    kanban_section["local_mode"] = payload["local_mode"]
+    if "local_mode" in payload:
+        kanban_section["local_mode"] = payload["local_mode"]
+    if "workspace_mode" in payload:
+        kanban_section["workspace_mode"] = payload["workspace_mode"]
     with _errors_to_500("failed to save config"):
         save_config(cfg)
     return get_config()  # the full GET shape, re-probing reachability

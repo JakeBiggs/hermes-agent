@@ -111,17 +111,36 @@ that must be a fanout, not fanout=false.
 """
 
 
+_SHARED_WORKSPACE_RULES = """
+
+SHARED CHECKOUT (kanban.workspace_mode=shared - local patch, 27 Dec 2026): this board has NO
+per-card branches and NO merge step. Every child runs in the SAME repo checkout and sees the
+commits of every child before it. So the order of the "tasks" list IS the plan: give every
+child parents=[i-1] (index of the previous child; the first child has no parents) instead of
+no parents - the chain is what makes the cards run one at a time in plan order. The rules
+above that say to prefer parallel tasks or to give independent tasks no parents do NOT apply
+on this board. Do not create any merge/integration card.
+"""
+
+
 def _system_prompt() -> str:
     """The decomposer prompt; local mode appends the worker-sizing rules so the first plan
     is already sized for one local worker run (the replan loop is the safety net, not the
-    mechanism)."""
+    mechanism); a shared checkout board appends the chain-instead-of-fanout rules."""
+    prompt = _SYSTEM_PROMPT
     try:
         from hermes_cli.kanban_worker_preflight import local_mode_enabled
         if local_mode_enabled():
-            return _SYSTEM_PROMPT + _LOCAL_SIZING_RULES
+            prompt += _LOCAL_SIZING_RULES
     except Exception:
         pass
-    return _SYSTEM_PROMPT
+    try:
+        from hermes_cli.kanban_worker_preflight import workspace_mode_for
+        if workspace_mode_for(kb.get_current_board()) == "shared":
+            prompt += _SHARED_WORKSPACE_RULES
+    except Exception:
+        pass
+    return prompt
 
 
 _USER_TEMPLATE = """Task id: {task_id}

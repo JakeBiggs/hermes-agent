@@ -1211,6 +1211,7 @@ def create_task(
     board_project_id, project_owner = board_project_link(_board_meta_for, board)
     if project_id is None and workspace_kind != "scratch":
         project_id = board_project_id
+    workspace_kind_given = workspace_kind
     if workspace_kind is None:
         workspace_kind = "scratch"
     if workspace_kind not in VALID_WORKSPACE_KINDS:
@@ -1226,6 +1227,32 @@ def create_task(
     project_id, project_obj, project_repo, workspace_kind = _resolve_project_link(
         conn, project_id, project_source_task_id, workspace_kind, workspace_path,
         owner=project_owner if project_id and project_id == board_project_id else None)
+    # kanban.workspace_mode=shared (local patch, 27 Dec 2026): a card created without an explicit
+    # workspace on a repo board runs in the board's OWN checkout instead of its own worktree +
+    # branch - the proven shared-checkout pipeline, where the plan is one ordered chain and the
+    # merger has nothing to merge. Explicit workspace_kind/workspace_path (and an explicit
+    # "scratch") always win.
+    if workspace_kind_given is None and workspace_path is None:
+        try:
+            from hermes_cli.kanban_worker_preflight import workspace_mode_for
+            shared = workspace_mode_for(board) == "shared"
+        except Exception:
+            shared = False
+        if shared:
+            repo = ""
+            if project_obj is not None and getattr(project_obj, "primary_path", None):
+                repo = str(project_obj.primary_path)
+            elif project_repo:
+                repo = str(project_repo)
+            else:
+                try:
+                    repo = str(_board_meta_for(board).get("default_workdir") or "").strip()
+                except Exception:
+                    repo = ""
+            if repo and workspace_kind in ("worktree", "scratch"):
+                workspace_kind = "dir"
+                workspace_path = repo
+                project_repo = None
     parents = tuple(p for p in parents if p)
     skills_list = _normalize_task_skills(skills)
 
