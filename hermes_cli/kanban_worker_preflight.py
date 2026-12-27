@@ -21,7 +21,9 @@ LOCAL_MODE_REASONING_EFFORT = "high"
 # reviewer added 22 Dec 2026: the reviewer profile runs on the local lane too when local mode is on
 # (the reviewer grid matched the paid reviewer on every mutant at $0); review dispatch is stamped
 # like any local worker and counts against the single-local-worker cap below.
-LOCAL_MODE_PROFILES = frozenset({"web-dev", "coder", "game-dev", "reviewer"})
+# merger added 26 Dec 2026: the merger card was the last paid (deepseek) card in a local-mode run;
+# on the local lane it is stamped like any worker and waits for the same single-local-worker slot.
+LOCAL_MODE_PROFILES = frozenset({"web-dev", "coder", "game-dev", "reviewer", "merger"})
 LOCAL_MODE_EVENT = "local_mode_route"
 
 
