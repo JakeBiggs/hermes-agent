@@ -88,6 +88,44 @@ def _validate_children_graph(children: list) -> None:
     if seen != len(children):
         raise ValueError("cyclic dependency detected in decomposed children list")
 
+    # Data-key ordering (local patch, 30 Dec 2026): a child that needs a data key
+    # another child adds must come after it (be its descendant) - otherwise the
+    # cards in between run against a repo whose loader requires a key the data
+    # file does not have yet (the whole suite goes red mid-chain).
+    adds: dict[str, list[int]] = {}
+    for idx, child in enumerate(children):
+        for fld in ("adds_keys", "needs_keys"):
+            vals = child.get(fld)
+            if vals is None:
+                continue
+            if not isinstance(vals, list) or not all(
+                isinstance(v, str) and v.strip() for v in vals
+            ):
+                raise ValueError(f"child[{idx}].{fld} must be a list of non-empty strings")
+        for key in child.get("adds_keys") or []:
+            adds.setdefault(key, []).append(idx)
+    ancestors_of: list[set[int]] = []
+    for idx, child in enumerate(children):
+        anc: set[int] = set()
+        stack = list(child.get("parents") or [])
+        while stack:
+            p = stack.pop()
+            if p in anc:
+                continue
+            anc.add(p)
+            stack.extend(children[p].get("parents") or [])
+        ancestors_of.append(anc)
+    for idx, child in enumerate(children):
+        for key in child.get("needs_keys") or []:
+            others = [j for j in adds.get(key, []) if j != idx]
+            bad = next((j for j in others if j not in ancestors_of[idx]), None)
+            if bad is not None:
+                raise ValueError(
+                    f"child[{idx}] needs data key '{key}' but child[{bad}] adds it and "
+                    f"is not an ancestor of child[{idx}] - put the adding child first "
+                    f"or merge them into one child"
+                )
+
 
 def decompose_triage_task(
     conn: sqlite3.Connection, task_id: str, *, root_assignee: Optional[str], children: list[dict],

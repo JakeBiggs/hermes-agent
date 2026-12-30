@@ -61,7 +61,9 @@ Output a single JSON object with this exact shape:
         "title": "<concrete task title, imperative voice, <= 80 chars>",
         "body":  "<detailed spec for the worker on this child task>",
         "assignee": "<profile name from the roster, or null for default>",
-        "parents": [<int>, ...]
+        "parents": [<int>, ...],
+        "adds_keys": ["<data key this child adds to the real data file>"],
+        "needs_keys": ["<data key that must already exist in the real data file>"]
       },
       ...
     ]
@@ -123,11 +125,24 @@ on this board. Do not create any merge/integration card.
 """
 
 
+_ORDERING_RULES = """
+
+PLAN ORDER MUST LEAVE THE BUILD GREEN BETWEEN CHILDREN (local patch, 30 Dec 2026): a child
+that needs a new data key to already exist in the repo must come AFTER (be a descendant of)
+the child that adds that key to the real data file - or make both changes ONE child. When a
+child adds a data key to the real data file, or needs one another child adds, declare it on
+that child as "adds_keys": ["<key>"] / "needs_keys": ["<key>"] (string arrays); the validator
+then rejects the plan if the order is wrong.
+"""
+
+
 def _system_prompt() -> str:
     """The decomposer prompt; local mode appends the worker-sizing rules so the first plan
     is already sized for one local worker run (the replan loop is the safety net, not the
-    mechanism); a shared checkout board appends the chain-instead-of-fanout rules."""
+    mechanism); a shared checkout board appends the chain-instead-of-fanout rules; every
+    board gets the ordering rules so a plan never lands a red build mid-chain."""
     prompt = _SYSTEM_PROMPT
+    prompt += _ORDERING_RULES
     try:
         from hermes_cli.kanban_worker_preflight import local_mode_enabled
         if local_mode_enabled():
