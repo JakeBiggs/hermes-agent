@@ -92,3 +92,59 @@ def test_decompose_records_audit_comment_and_event(kanban_home):
 
 
 
+
+
+# --- data-key ordering (local patch, 30 Dec 2026) ---------------------------
+
+
+def test_data_key_order_rejects_required_before_added():
+    from hermes_cli.kanban_db_graph import _validate_children_graph
+
+    children = [
+        {"title": "make shield required in the loader", "assignee": "dev",
+         "needs_keys": ["enemies.shield"]},
+        {"title": "add shield:0 to the enemy data", "assignee": "dev",
+         "parents": [0], "adds_keys": ["enemies.shield"]},
+    ]
+    with pytest.raises(ValueError, match="needs data key"):
+        _validate_children_graph(children)
+
+
+def test_data_key_order_accepts_adder_before_needer():
+    from hermes_cli.kanban_db_graph import _validate_children_graph
+
+    children = [
+        {"title": "add shield:0 to the enemy data", "assignee": "dev",
+         "adds_keys": ["enemies.shield"]},
+        {"title": "make shield required in the loader", "assignee": "dev",
+         "parents": [0], "needs_keys": ["enemies.shield"]},
+    ]
+    _validate_children_graph(children)  # must not raise
+
+
+def test_data_key_order_rejects_needer_not_descended_from_adder():
+    from hermes_cli.kanban_db_graph import _validate_children_graph
+
+    children = [
+        {"title": "add shield:0 to the enemy data", "assignee": "dev",
+         "adds_keys": ["enemies.shield"]},
+        {"title": "make shield required in the loader", "assignee": "dev",
+         "needs_keys": ["enemies.shield"]},
+    ]
+    with pytest.raises(ValueError, match="not an ancestor"):
+        _validate_children_graph(children)
+
+
+def test_data_key_order_ignores_keys_no_sibling_adds():
+    from hermes_cli.kanban_db_graph import _validate_children_graph
+
+    children = [{"title": "uses an existing key", "assignee": "dev",
+                 "needs_keys": ["enemies.hp"]}]
+    _validate_children_graph(children)  # assumed already in the repo
+
+
+def test_data_key_fields_must_be_string_lists():
+    from hermes_cli.kanban_db_graph import _validate_children_graph
+
+    with pytest.raises(ValueError, match="list of non-empty strings"):
+        _validate_children_graph([{"title": "x", "adds_keys": ["ok", ""]}])
